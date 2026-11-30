@@ -1,0 +1,21 @@
+[package]
+name = "gtavi-offsets-dumper"
+version = "0.2.0"
+edition = "2024"
+description = "Fast multi-threaded static PE & live-process offset/native dumper for GTA VI (game_scarlett_master.exe)"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
