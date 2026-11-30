@@ -162,9 +162,20 @@ fn scan_single(buf: &[u8], base_rva: u32, pat: &CompiledPattern, start: usize, e
 pub enum Extract {
     /// RVA = match_rva + offset.
     Site(i32),
+    /// Follows an `E8`/`E9` rel32 call/jump at `match_rva + call_offset` -> callee RVA.
+    CallTarget(usize),
     /// Decodes a 32-bit signed RIP-relative displacement inside an instruction starting at `match_rva + insn_offset`.
     /// Target RVA = match_rva + insn_offset + insn_len + disp32 + addend.
     RipRel32 {
+        insn_offset: usize,
+        disp_offset: usize,
+        insn_len: usize,
+        addend: i32,
+    },
+    /// Follows an `E8`/`E9` rel32 call/jump at `match_rva + call_offset`, then decodes a
+    /// RIP-relative displacement inside the callee at `callee_rva + insn_offset`.
+    FollowCallRipRel32 {
+        call_offset: usize,
         insn_offset: usize,
         disp_offset: usize,
         insn_len: usize,
@@ -177,6 +188,11 @@ impl Extract {
         let m_off = (match_rva - base_rva) as usize;
         match *self {
             Extract::Site(offset) => Some((match_rva as i64 + offset as i64) as u32),
+            Extract::CallTarget(call_offset) => {
+                let c_off = m_off + call_offset;
+                let call_disp = i32::from_le_bytes(buf.get(c_off + 1..c_off + 5)?.try_into().ok()?);
+                u32::try_from(match_rva as i64 + call_offset as i64 + 5 + call_disp as i64).ok()
+            }
             Extract::RipRel32 {
                 insn_offset,
                 disp_offset,
@@ -186,6 +202,25 @@ impl Extract {
                 let d_off = m_off + insn_offset + disp_offset;
                 let disp = i32::from_le_bytes(buf.get(d_off..d_off + 4)?.try_into().ok()?);
                 let next_ip = match_rva as i64 + insn_offset as i64 + insn_len as i64;
+                u32::try_from(next_ip + disp as i64 + addend as i64).ok()
+            }
+            Extract::FollowCallRipRel32 {
+                call_offset,
+                insn_offset,
+                disp_offset,
+                insn_len,
+                addend,
+            } => {
+                let c_off = m_off + call_offset;
+                let call_disp = i32::from_le_bytes(buf.get(c_off + 1..c_off + 5)?.try_into().ok()?);
+                let callee_rva = u32::try_from(
+                    match_rva as i64 + call_offset as i64 + 5 + call_disp as i64,
+                )
+                .ok()?;
+                let callee_off = usize::try_from(callee_rva.checked_sub(base_rva)?).ok()?;
+                let d_off = callee_off + insn_offset + disp_offset;
+                let disp = i32::from_le_bytes(buf.get(d_off..d_off + 4)?.try_into().ok()?);
+                let next_ip = callee_rva as i64 + insn_offset as i64 + insn_len as i64;
                 u32::try_from(next_ip + disp as i64 + addend as i64).ok()
             }
         }

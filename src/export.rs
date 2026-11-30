@@ -136,6 +136,10 @@ pub fn render_rust(b: &DumpBundle<'_>) -> String {
     let _ = writeln!(s, "pub const PE_TIMESTAMP: u32 = {:#010x};", b.pe.timestamp);
     let _ = writeln!(s, "pub const SIZE_OF_IMAGE: u32 = {:#010x};", b.pe.size_of_image);
     let _ = writeln!(s, "pub const PREFERRED_BASE: u64 = {:#018x};\n", b.pe.preferred_base);
+    let _ = writeln!(
+        s,
+        "#[inline]\npub const fn runtime_va(image_base: u64, rva: u32) -> u64 {{\n    image_base + rva as u64\n}}\n"
+    );
 
     for cat in Category::ALL {
         let _ = writeln!(s, "// --- {} ---", cat.title());
@@ -189,7 +193,11 @@ pub fn render_cpp(b: &DumpBundle<'_>) -> String {
     let _ = writeln!(s, "namespace gtavi {{");
     let _ = writeln!(s, "    inline constexpr uint32_t PE_TIMESTAMP = {:#010x}u;", b.pe.timestamp);
     let _ = writeln!(s, "    inline constexpr uint32_t SIZE_OF_IMAGE = {:#010x}u;", b.pe.size_of_image);
-    let _ = writeln!(s, "    inline constexpr uint64_t PREFERRED_BASE = {:#018x}ull;\n", b.pe.preferred_base);
+    let _ = writeln!(s, "    inline constexpr uint64_t PREFERRED_BASE = {:#018x}ull;", b.pe.preferred_base);
+    let _ = writeln!(
+        s,
+        "    [[nodiscard]] inline constexpr uintptr_t runtime_va(uintptr_t image_base, uint32_t rva) noexcept {{ return image_base + rva; }}\n"
+    );
 
     for cat in Category::ALL {
         let _ = writeln!(s, "    namespace {} {{", cat.slug());

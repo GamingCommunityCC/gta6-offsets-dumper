@@ -5,7 +5,6 @@ mod pattern;
 mod pe;
 mod signatures;
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -15,30 +14,80 @@ use pe::PeImage;
 fn print_help() {
     println!(
         "gtavi-offsets-dumper v{}\n\
+         Build-agnostic static PE & live-process offset/native dumper for GTA VI (game_scarlett_master.exe).\n\
+         Works across any compatibility layer / loader / build (MEM_IMAGE, MEM_MAPPED, or MEM_PRIVATE VirtualAlloc).\n\
          \n\
          USAGE:\n\
            gtavi-offsets-dumper [OPTIONS]\n\
-           gtavi-offsets-dumper find <i32> | next <i32> | set <0xaddr> <i32>\n\
-           gtavi-offsets-dumper aob \"48 8B 05 ?? ?? ?? ??\" [--proc <name>]\n\
+           gtavi-offsets-dumper find <i32> | next <i32> | set <0xaddr> <i32> [--proc <name>] [--pid <pid>]\n\
+           gtavi-offsets-dumper aob \"48 8B 05 ?? ?? ?? ??\" [--proc <name>] [--pid <pid>]\n\
          \n\
          OPTIONS:\n\
-           --exe <path>      Path to game_scarlett_master.exe (auto-detected if omitted)\n\
+           --exe <path>      Path to game_scarlett_master.exe (auto-detected from CWD, parents, GTAVI_EXE, or running builds)\n\
            --out <dir>       Output directory (default: ./dumps)\n\
-           --live            Also attach to running victory.exe/game and dump live pools/threads/tables\n\
+           --live            Auto-detect any running build hosting game_scarlett_master.exe and dump live state/VAs\n\
            --pid <pid>       Attach live scan to a specific PID (implies --live)\n\
-           --proc <name>     Process name for --live / aob (default: victory-opt.exe / victory.exe)\n\
-           --no-natives      Skip writing full ~6,800+ natives.txt / natives.json\n\
-           -h, --help        Show this help message"
-        , env!("CARGO_PKG_VERSION")
+           --proc <name>     Filter live process by exact name or substring (default: auto-detect any running build)\n\
+           --list-procs      List running host/game processes with GTA VI mapped in memory\n\
+           --no-natives      Skip writing full natives.txt / natives.json\n\
+           -h, --help        Show this help message",
+        env!("CARGO_PKG_VERSION")
     );
 }
 
 fn auto_find_exe() -> Option<PathBuf> {
-    let candidates = [
-        PathBuf::from("game_scarlett_master.exe"),
-        PathBuf::from(r"C:\Users\ysssw\Downloads\file\game_scarlett_master.exe"),
-    ];
-    candidates.into_iter().find(|p| p.is_file())
+    if let Ok(env_path) = std::env::var("GTAVI_EXE") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+
+    let mut search_roots = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = Some(cwd.as_path());
+        for _ in 0..4 {
+            if let Some(dir) = cur {
+                search_roots.push(dir.to_path_buf());
+                cur = dir.parent();
+            }
+        }
+    }
+    if let Ok(self_exe) = std::env::current_exe() {
+        let mut cur = self_exe.parent();
+        for _ in 0..3 {
+            if let Some(dir) = cur {
+                let p = dir.to_path_buf();
+                if !search_roots.contains(&p) {
+                    search_roots.push(p);
+                }
+                cur = dir.parent();
+            }
+        }
+    }
+
+    for root in search_roots {
+        for rel in ["game_scarlett_master.exe", "title/game_scarlett_master.exe"] {
+            let cand = root.join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    live::find_running_game_exes().into_iter().next()
+}
+
+fn parse_proc_and_pid(args: &[String]) -> (Option<&str>, Option<u32>) {
+    let proc_filter = args
+        .windows(2)
+        .find(|w| w[0] == "--proc")
+        .map(|w| w[1].as_str());
+    let explicit_pid = args
+        .windows(2)
+        .find(|w| w[0] == "--pid")
+        .and_then(|w| w[1].parse().ok());
+    (proc_filter, explicit_pid)
 }
 
 fn main() {
@@ -47,8 +96,12 @@ fn main() {
         print_help();
         return;
     }
-    if matches!(args.get(1).map(String::as_str), Some("find" | "next" | "set")) {
-        if let Err(e) = live::run_value_hunt(&args) {
+    if matches!(
+        args.get(1).map(String::as_str),
+        Some("find" | "next" | "set")
+    ) {
+        let (proc_filter, explicit_pid) = parse_proc_and_pid(&args);
+        if let Err(e) = live::run_value_hunt(&args, proc_filter, explicit_pid) {
             eprintln!("error: {e}");
             std::process::exit(1);
         }
@@ -56,11 +109,11 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("aob") {
         let Some(pat) = args.get(2) else {
-            eprintln!("usage: gtavi-offsets-dumper aob \"<bytes>\"");
+            eprintln!("usage: gtavi-offsets-dumper aob \"<bytes>\" [--proc <name>] [--pid <pid>]");
             std::process::exit(1);
         };
-        let proc_filter = args.windows(2).find(|w| w[0] == "--proc").map(|w| w[1].as_str());
-        if let Err(e) = live::run_live_aob(pat, proc_filter) {
+        let (proc_filter, explicit_pid) = parse_proc_and_pid(&args);
+        if let Err(e) = live::run_live_aob(pat, proc_filter, explicit_pid) {
             eprintln!("error: {e}");
             std::process::exit(1);
         }
@@ -70,6 +123,7 @@ fn main() {
     let mut exe_path: Option<PathBuf> = None;
     let mut out_dir = PathBuf::from("dumps");
     let mut do_live = false;
+    let mut list_procs = false;
     let mut explicit_pid: Option<u32> = None;
     let mut proc_filter: Option<String> = None;
     let mut write_natives = true;
@@ -88,6 +142,7 @@ fn main() {
                 }
             }
             "--live" => do_live = true,
+            "--list-procs" => list_procs = true,
             "--pid" => {
                 i += 1;
                 explicit_pid = args.get(i).and_then(|v| v.parse().ok());
@@ -109,8 +164,22 @@ fn main() {
         i += 1;
     }
 
+    if list_procs {
+        let resolved_exe = exe_path.or_else(auto_find_exe);
+        if let Some(ref p) = resolved_exe {
+            if let Ok(bytes) = fs::read(p) {
+                if let Ok(pe) = PeImage::parse(&bytes) {
+                    live::print_live_processes(Some(&pe));
+                    return;
+                }
+            }
+        }
+        live::print_live_processes(None);
+        return;
+    }
+
     let exe_path = exe_path.or_else(auto_find_exe).unwrap_or_else(|| {
-        eprintln!("could not find game_scarlett_master.exe (pass --exe <path>)");
+        eprintln!("could not find game_scarlett_master.exe (pass --exe <path> or set GTAVI_EXE)");
         std::process::exit(1);
     });
 
@@ -140,14 +209,9 @@ fn main() {
     let imports = pe.imports();
     let elapsed_ms = scan_start.elapsed().as_secs_f64() * 1000.0;
 
-    let resolved_map: HashMap<&str, u32> = resolved
-        .iter()
-        .filter_map(|r| r.rva.map(|v| (r.name, v)))
-        .collect();
-
-    let live_report = if do_live {
-        match live::run_live_dump(&pe, &resolved_map, proc_filter.as_deref(), explicit_pid) {
-            Ok(rep) => Some(rep),
+    let live_info = if do_live {
+        match live::run_live_dump(&pe, &resolved, proc_filter.as_deref(), explicit_pid) {
+            Ok(info) => Some(info),
             Err(e) => {
                 eprintln!("live dump warning: {e}");
                 None
@@ -169,7 +233,7 @@ fn main() {
         natives: &natives,
         imports: &imports,
         elapsed_ms,
-        live_report: live_report.as_deref(),
+        live_report: live_info.as_ref().map(|(rep, _, _)| rep.as_str()),
     };
 
     if let Err(e) = export::write_outputs(Path::new(&out_dir), &bundle, write_natives) {
@@ -196,6 +260,9 @@ fn main() {
         natives.len()
     );
     println!("  IAT Imports: {} slots", imports.len());
+    if let Some((_, ref proc_summary, image_base)) = live_info {
+        println!("  Live Target: {proc_summary} @ image_base={image_base:#018x}");
+    }
     println!("  Written to:  {}", out_dir.display());
     if ok_cnt < resolved.len() {
         println!("  Missing signatures:");
